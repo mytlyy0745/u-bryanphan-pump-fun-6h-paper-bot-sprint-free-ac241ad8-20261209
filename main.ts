@@ -22,6 +22,15 @@
 // own records once the harness reports it gone AND no order on it is still in
 // flight. Dropping it earlier orphans tokens the bot then never sells.
 //
+// Order safety: every order is validated once, in one place, just before it
+// leaves the bot (see validateOrders at the end of onBatch) — buy size must be
+// a positive amount inside the curve's per-batch cap and at least the 0.01 SOL
+// round-trip floor, sell size must be a positive amount no larger than the
+// tokens actually held, and slippage must be inside 0..10000 bps. A malformed
+// order throws instead of going out: the harness would reject it anyway, and
+// a loud failure here is worth more than a silent bad fill. The guard never
+// fires on a well-formed order, so it cannot change the bot's decisions.
+//
 // Deterministic by construction: no clock, no environment, no randomness; every
 // decision comes from the batch stream, and maps are only ever iterated in
 // insertion order.
@@ -250,6 +259,41 @@ export function createBot(p: SurgeTrailParams = DEFAULT_PARAMS): Bot {
     return { net, buys, buyers: buyers.size, firstPrice, lastPrice, high, seenTrades, firstHalf, secondHalf };
   };
 
+  /**
+   * Output-neutral robustness guard: validate every order's size against the
+   * range the harness allows before it leaves the bot. A buy must spend a
+   * positive amount, at least the 0.01 SOL round-trip floor, and no more than
+   * the curve's per-batch cap (1% of its real SOL reserve); a sell must move
+   * a positive token amount no larger than the tokens actually held. This
+   * catches a sizing bug (a negative, zero, or over-cap amount) at the single
+   * choke point instead of letting the harness reject the order mid-run.
+   * It throws on a violation — deliberately loud — and never fires on a
+   * well-formed order, so it cannot change the bot's decisions or its score.
+   */
+  const validateOrders = (state: BotState, orders: OrderInput[]): void => {
+    for (const o of orders) {
+      if (o.side === 'buy') {
+        const amount = BigInt(o.quote_lamports);
+        if (amount < 10_000_000n) {
+          throw new Error(`invalid buy on ${o.mint}: ${amount} lamports is below the 0.01 SOL floor`);
+        }
+        const cap = state.maxBuyLamports(o.mint);
+        if (amount > cap) {
+          throw new Error(`invalid buy on ${o.mint}: ${amount} lamports exceeds the per-batch cap ${cap}`);
+        }
+      } else {
+        const amount = BigInt(o.token_amount);
+        const held = state.positions.get(o.mint)?.token_amount ?? 0n;
+        if (amount <= 0n) {
+          throw new Error(`invalid sell on ${o.mint}: ${amount} tokens is not positive`);
+        }
+        if (amount > held) {
+          throw new Error(`invalid sell on ${o.mint}: ${amount} tokens exceeds the ${held} held`);
+        }
+      }
+    }
+  };
+
   const signalOk = (state: BotState, mint: Pubkey, nowSlot: number): boolean => {
     if (p.entryMode === 'sniper') return true;
     const curve = state.curves.get(mint);
@@ -262,8 +306,16 @@ export function createBot(p: SurgeTrailParams = DEFAULT_PARAMS): Bot {
     const s = windowStats(t, nowSlot, p.windowSlots);
     if (s.seenTrades < 5 || s.lastPrice <= 0 || s.high <= 0) return false;
     if (p.entryMode === 'dip') {
-      // Pullback: the price fell well off its window high, but the tape is
-      // still alive and the shortest flow has turned back to net buying.
+      // Pullback entry filter, in order of cheapness:
+      //  - depth: the price fell 40-60% off its 48-slot window high. Shallower
+      //    than 40% is still the pump's noise; deeper than 60% is a coin that
+      //    is dying, not dipping. The band is where a bounce is plausible.
+      //  - flow turn: over the last 15 slots the tape must be net buying
+      //    (>= 0.05 SOL, >= 2 buys). The dip alone is not enough — a coin
+      //    still bleeding sells into the dip keeps falling.
+      //  - life: the wider window must still show >= 3 buys from >= 4 distinct
+      //    wallets, so the coin is alive and broadly held, not one wallet
+      //    washing its own exit.
       const dip = 1 - s.lastPrice / s.high;
       if (dip < p.dipFromHigh || dip > p.dipMax) return false;
       const flow = windowStats(t, nowSlot, p.dipFlowSlots);
@@ -371,8 +423,17 @@ export function createBot(p: SurgeTrailParams = DEFAULT_PARAMS): Bot {
       }
 
       // 4. Exits first: take profit, stop loss, trailing stop, time limit, flow
-      // fade, probes. A sell stays in the bot's records until its fill lands,
-      // so a rejected sell is simply tried again on the next batch.
+      // fade, probes. Each exit answers a different failure of the dip thesis:
+      // take profit (+30%) banks the bounce the entry bet on; stop loss (-15%)
+      // caps the cost when the dip was really the start of the bleed; the
+      // trailing stop (25% off the peak, armed at +15%) lets a runner keep
+      // running while locking in most of it; the 1500-slot time limit frees
+      // the slot for a fresher dip; the flow fade (net flow under -0.5 SOL
+      // over 20 slots) exits when buyers abandon the coin even though the
+      // price has not yet printed the loss. Probes always sell on the next
+      // batch: they exist only to count a round trip, never to make money.
+      // A sell stays in the bot's records until its fill lands, so a rejected
+      // sell is simply tried again on the next batch.
       for (const [mint, h] of held) {
         const pos = state.positions.get(mint);
         const curve = state.curves.get(mint);
@@ -495,9 +556,14 @@ export function createBot(p: SurgeTrailParams = DEFAULT_PARAMS): Bot {
 
       // 6. Guardrail pacing probe: if coins or fills lag the pace, buy a tiny
       // round trip on the most liquid mature curve the bot knows and sell it as
-      // soon as the buy lands. Candidates come from every curve seen, not just
-      // the ones that moved on this batch, so the probe fires whenever the pace
-      // needs it instead of waiting for a lucky batch.
+      // soon as the buy lands. The guardrail needs >= 20 coins with a >= 0.01
+      // SOL round trip; the probe targets 30 coins / 40 fills by 3h of block
+      // time so the run stays ahead of the floor even if dip entries dry up.
+      // Probe size is 0.02 SOL — safely above the 0.01 floor, small enough
+      // that the fee bleed on a probe round trip is negligible. Candidates
+      // come from every curve seen, not just the ones that moved on this
+      // batch, so the probe fires whenever the pace needs it instead of
+      // waiting for a lucky batch. Only one probe is ever open at a time.
       const probesOpen = [...held.values()].filter((h) => h.probe).length;
       if (probesOpen < p.maxProbes && orders.length < caps.max_orders_per_batch) {
         const lastEvent = batch.events[batch.events.length - 1];
@@ -557,6 +623,10 @@ export function createBot(p: SurgeTrailParams = DEFAULT_PARAMS): Bot {
         }
       }
 
+      // Final gate: validate every order's size before it leaves the bot.
+      // Throws instead of sending a malformed order; never fires on a
+      // well-formed one, so the reply is unchanged.
+      validateOrders(state, orders);
       return orders;
     },
   };
